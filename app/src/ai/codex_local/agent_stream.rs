@@ -136,8 +136,21 @@ fn parked_questions_by_thread() -> &'static Mutex<HashMap<String, ParkedQuestion
     PARKED_QUESTIONS_BY_THREAD.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+static LIVE_COMMAND_OUTPUTS: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+
 fn resumable_turns() -> &'static Mutex<HashMap<String, TurnCarryState>> {
     RESUMABLE_TURNS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn live_command_outputs() -> &'static Mutex<HashMap<String, String>> {
+    LIVE_COMMAND_OUTPUTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn live_command_output(action_id: &str) -> Option<String> {
+    live_command_outputs()
+        .lock()
+        .ok()
+        .and_then(|map| map.get(action_id).cloned())
 }
 
 /// Returns `true` if `action_id` is an interactive Codex shell command waiting for user approval.
@@ -188,6 +201,7 @@ pub fn try_execute_parked_command(
         return None;
     }
 
+    let action_id_owned = action_id.to_owned();
     Some(Box::pin(async move {
         let mut carry = parked.carry;
         carry.tracked_items.remove(&parked.codex_item_id);
@@ -199,9 +213,14 @@ pub fn try_execute_parked_command(
             return (format!("Failed to approve Codex command: {err}"), 1);
         }
 
+        if let Ok(mut out_map) = live_command_outputs().lock() {
+            out_map.insert(action_id_owned.clone(), String::new());
+        }
+
         let mut streamed_delta = String::new();
         let mut final_output: Option<String> = None;
         let mut exit_code: i32 = 0;
+        let mut deferred: VecDeque<ThreadEvent> = VecDeque::new();
 
         loop {
             let Some(ev) = next_carry_event(&mut carry).await else {
@@ -221,11 +240,7 @@ pub fn try_execute_parked_command(
                             .client
                             .reply_to_server_request(id, json!({ "decision": "accept" }));
                     } else {
-                        carry.buffered_events.push_back(ThreadEvent::ServerRequest {
-                            id,
-                            method,
-                            params,
-                        });
+                        deferred.push_back(ThreadEvent::ServerRequest { id, method, params });
                     }
                 }
                 ThreadEvent::Notification { method, params } => match method.as_str() {
@@ -234,6 +249,9 @@ pub fn try_execute_parked_command(
                     {
                         if let Some(d) = params["delta"].as_str() {
                             streamed_delta.push_str(d);
+                            if let Ok(mut out_map) = live_command_outputs().lock() {
+                                out_map.insert(action_id_owned.clone(), streamed_delta.clone());
+                            }
                         }
                     }
                     "item/completed"
@@ -253,19 +271,22 @@ pub fn try_execute_parked_command(
                         break;
                     }
                     "turn/completed" => {
-                        carry
-                            .buffered_events
-                            .push_back(ThreadEvent::Notification { method, params });
+                        deferred.push_back(ThreadEvent::Notification { method, params });
                         break;
                     }
                     _ => {
-                        carry
-                            .buffered_events
-                            .push_back(ThreadEvent::Notification { method, params });
+                        deferred.push_back(ThreadEvent::Notification { method, params });
                     }
                 },
             }
         }
+
+        if let Ok(mut out_map) = live_command_outputs().lock() {
+            out_map.remove(&action_id_owned);
+        }
+
+        deferred.append(&mut carry.buffered_events);
+        carry.buffered_events = deferred;
 
         let tid = carry.thread_id.clone();
         if let Ok(mut map) = resumable_turns().lock() {
@@ -295,6 +316,7 @@ pub fn accept_parked_file_change(action_id: &str) -> Option<BoxFuture<'static, (
             return;
         }
 
+        let mut deferred: VecDeque<ThreadEvent> = VecDeque::new();
         loop {
             let Some(ev) = next_carry_event(&mut carry).await else {
                 break;
@@ -307,16 +329,16 @@ pub fn accept_parked_file_change(action_id: &str) -> Option<BoxFuture<'static, (
                     break;
                 }
                 ThreadEvent::Notification { method, params } if method == "turn/completed" => {
-                    carry
-                        .buffered_events
-                        .push_back(ThreadEvent::Notification { method, params });
+                    deferred.push_back(ThreadEvent::Notification { method, params });
                     break;
                 }
                 other => {
-                    carry.buffered_events.push_back(other);
+                    deferred.push_back(other);
                 }
             }
         }
+        deferred.append(&mut carry.buffered_events);
+        carry.buffered_events = deferred;
 
         let tid = carry.thread_id.clone();
         if let Ok(mut map) = resumable_turns().lock() {

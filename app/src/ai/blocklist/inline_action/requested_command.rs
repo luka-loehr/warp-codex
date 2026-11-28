@@ -1640,10 +1640,14 @@ impl View for RequestedCommandView {
         // When expanded details are rendered using a regular block, having a non-zero horizontal
         // margin while toggled expanded will cause the body to look wider than the header.
         // The expanded details should also appear connected to the header, so we remove bottom margin in this case.
-        let is_rendered_above_expanded_command_block = {
+        let (is_rendered_above_expanded_command_block, has_terminal_command_block) = {
             let terminal_model = self.terminal_model.lock();
+            let has_block = terminal_model
+                .block_list()
+                .block_for_ai_action_id(&self.action_id)
+                .is_some();
 
-            is_last_output_message_in_output
+            let above_block = is_last_output_message_in_output
                 && self.action_type.is_requested_command()
                 && action_status.as_ref().is_some_and(|status| {
                     status.is_running() || (status.is_success() || status.is_failed())
@@ -1655,7 +1659,8 @@ impl View for RequestedCommandView {
                     .is_requested_command_block_immediately_after_ai_block(
                         self.ai_block_view_id,
                         &self.action_id,
-                    )
+                    );
+            (above_block, has_block)
         };
 
         // When the requested command is expanded but there is no subsequent block containing
@@ -1668,6 +1673,19 @@ impl View for RequestedCommandView {
             && self.action_type.is_requested_command()
             && self.editor.is_some();
 
+        // Commands executed directly by local Codex do not create a separate Warp PTY block;
+        // render the full command and live/final output inline when expanded.
+        let should_render_inline_command_detail = self.is_header_expanded
+            && self.action_type.is_requested_command()
+            && !should_render_editor
+            && !has_terminal_command_block
+            && action_status.as_ref().is_some_and(|status| {
+                matches!(
+                    status,
+                    AIActionStatus::RunningAsync | AIActionStatus::Finished(..)
+                )
+            });
+
         // For MCP tools, when expanded, show either the tool call details or the JSON response.
         let should_render_mcp_content = self.is_header_expanded
             && self.action_type.is_mcp_tool()
@@ -1677,6 +1695,7 @@ impl View for RequestedCommandView {
             !self.derived_from_citations.is_empty() && !self.block_model.status(app).is_streaming();
         let header_element = self.render_header(
             !should_render_editor
+                && !should_render_inline_command_detail
                 && !should_render_mcp_content
                 && !is_rendered_above_expanded_command_block
                 && !has_citations_footer,
@@ -1702,6 +1721,129 @@ impl View for RequestedCommandView {
                 )
                 .with_max_height(MAX_EDITOR_HEIGHT)
                 .finish(),
+            );
+        }
+
+        if should_render_inline_command_detail {
+            let font_family = appearance.monospace_font_family();
+            let text_main = blended_colors::text_main(theme, theme.background());
+            let text_sub = blended_colors::text_sub(theme, theme.background());
+            let mut detail_col =
+                Flex::column().with_cross_axis_alignment(CrossAxisAlignment::Stretch);
+
+            detail_col.add_child(
+                Text::new(
+                    format!("$ {}", self.command_text()),
+                    font_family,
+                    TREE_FONT_SIZE,
+                )
+                .with_color(text_main)
+                .with_selectable(true)
+                .finish(),
+            );
+
+            let (output_label, output_text, is_error) = match action_status.as_ref() {
+                Some(AIActionStatus::RunningAsync) => {
+                    let live =
+                        crate::ai::codex_local::live_command_output(&self.action_id.to_string())
+                            .unwrap_or_default();
+                    if live.trim().is_empty() {
+                        ("Output", "Running command...".to_owned(), false)
+                    } else {
+                        ("Output (running)", live, false)
+                    }
+                }
+                Some(AIActionStatus::Finished(result)) => match &result.result {
+                    AIAgentActionResultType::RequestCommandOutput(
+                        RequestCommandOutputResult::Completed {
+                            output, exit_code, ..
+                        },
+                    ) => {
+                        let failed = !exit_code.was_successful();
+                        let body = if output.trim().is_empty() {
+                            if failed {
+                                format!("(no output — exit {exit_code})")
+                            } else {
+                                "(no output)".to_owned()
+                            }
+                        } else if failed {
+                            format!(
+                                "{output}
+
+(exit {exit_code})"
+                            )
+                        } else {
+                            output.clone()
+                        };
+                        ("Output", body, failed)
+                    }
+                    _ => ("Output", "(completed)".to_owned(), false),
+                },
+                _ => ("Output", String::new(), false),
+            };
+
+            if !output_text.is_empty() {
+                detail_col.add_child(
+                    Container::new(
+                        Text::new_inline(output_label.to_owned(), font_family, TREE_FONT_SIZE)
+                            .with_color(text_sub)
+                            .soft_wrap(false)
+                            .finish(),
+                    )
+                    .with_padding_top(10.)
+                    .with_padding_bottom(4.)
+                    .finish(),
+                );
+                detail_col.add_child(
+                    Text::new(output_text, font_family, TREE_FONT_SIZE)
+                        .with_color(if is_error {
+                            theme.ui_error_color()
+                        } else {
+                            text_main
+                        })
+                        .with_selectable(true)
+                        .finish(),
+                );
+            }
+
+            let scrollable = NewScrollable::vertical(
+                SingleAxisConfig::Clipped {
+                    handle: self.mcp_scroll_state.clone(),
+                    child: detail_col.finish(),
+                },
+                theme.nonactive_ui_detail().into(),
+                theme.active_ui_detail().into(),
+                warpui::elements::Fill::None,
+            )
+            .with_vertical_scrollbar(ScrollableAppearance::new(ScrollbarWidth::Auto, false))
+            .with_propagate_mousewheel_if_not_handled(true)
+            .finish();
+
+            let constrained = ConstrainedBox::new(scrollable)
+                .with_max_height(MAX_EDITOR_HEIGHT)
+                .finish();
+
+            let selected_text = self.mcp_content_selected_text.clone();
+            let selectable = SelectableArea::new(
+                self.mcp_content_selection_handle.clone(),
+                #[allow(clippy::unwrap_used)]
+                move |selection_args, _, _| {
+                    *selected_text.write().unwrap() = selection_args.selection;
+                },
+                constrained,
+            )
+            .on_selection_updated(|ctx, _| {
+                ctx.dispatch_typed_action(RequestedCommandViewAction::SelectText);
+            })
+            .finish();
+
+            content.add_child(
+                Container::new(selectable)
+                    .with_horizontal_padding(INLINE_ACTION_HORIZONTAL_PADDING)
+                    .with_vertical_padding(REQUESTED_COMMAND_BODY_VERTICAL_PADDING)
+                    .with_background(theme.background())
+                    .with_corner_radius(CornerRadius::with_bottom(Radius::Pixels(7.)))
+                    .finish(),
             );
         }
 
