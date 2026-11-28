@@ -1285,6 +1285,8 @@ impl BlocklistAIActionModel {
         reason: Option<CancellationReason>,
         ctx: &mut ModelContext<Self>,
     ) {
+        crate::ai::codex_local::cancel_parked_action(&pending_action.id.to_string());
+
         if matches!(
             pending_action.action,
             AIAgentActionType::RequestComputerUse(_)

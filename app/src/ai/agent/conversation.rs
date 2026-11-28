@@ -2554,13 +2554,20 @@ impl AIConversation {
         } in new_exchanges.into_iter()
         {
             let completed_exchange = self.mark_exchange_completed(&task_id, exchange_id)?;
+            let resolved_action_ids: std::collections::HashSet<_> = completed_exchange
+                .input
+                .iter()
+                .filter_map(|inp| inp.action_result().map(|r| r.id.clone()))
+                .collect();
             let output = completed_exchange
                 .output_status
                 .output()
                 .map(Shared::get_owned);
             if let Some(output_shared) = output {
                 let output = output_shared.get();
-                has_new_actions |= output.actions().next().is_some();
+                has_new_actions |= output.actions().any(|action| {
+                    action.requires_result && !resolved_action_ids.contains(&action.id)
+                });
 
                 if let Some(new_suggestions) = output.suggestions.clone() {
                     if let Some(existing_suggestions) = self.existing_suggestions.as_mut() {

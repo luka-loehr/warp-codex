@@ -174,7 +174,36 @@ impl RequestFileEditsExecutor {
             log::warn!("Tried to execute a RequestFileEdits action without a registered storage");
             return ActionExecution::NotReady;
         };
-        let result_future = storage.accept_and_save(ctx);
+        let result_future = if let Some(codex_fut) =
+            crate::ai::codex_local::accept_parked_file_change(&id.to_string())
+        {
+            let id_for_save = id.clone();
+            let (save_tx, save_rx) = oneshot::channel();
+            ctx.spawn(
+                async move {
+                    codex_fut.await;
+                },
+                move |me, _, ctx| {
+                    let fut = me
+                        .diff_storages
+                        .get(&id_for_save)
+                        .map(|s| s.accept_and_save(ctx));
+                    let _ = save_tx.send(fut);
+                },
+            );
+            async move {
+                match save_rx.await {
+                    Ok(Some(fut)) => fut.await,
+                    _ => RequestFileEditsResult::DiffApplicationFailed {
+                        error: "The review surface holding these edits no longer exists"
+                            .to_string(),
+                    },
+                }
+            }
+            .boxed()
+        } else {
+            storage.accept_and_save(ctx)
+        };
 
         let identifiers = self
             .generate_ai_identifiers(&input.conversation_id, id, ctx)

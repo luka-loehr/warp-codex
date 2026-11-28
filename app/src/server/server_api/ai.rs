@@ -2445,12 +2445,16 @@ impl AIClient for ServerApi {
     #[cfg(not(feature = "agent_mode_evals"))]
     async fn get_ai_credit_availability(&self) -> Result<AICreditAvailability, anyhow::Error> {
         let snap = crate::ai::codex_local::snapshot_or_init().await;
-        Ok(crate::ai::codex_local::credit_availability_from_snapshot(&snap))
+        Ok(crate::ai::codex_local::credit_availability_from_snapshot(
+            &snap,
+        ))
     }
 
     async fn get_chatgpt_connection(&self) -> Result<ChatGPTConnectionStatus, anyhow::Error> {
         let snap = crate::ai::codex_local::snapshot_or_init().await;
-        Ok(crate::ai::codex_local::chatgpt_connection_from_snapshot(&snap))
+        Ok(crate::ai::codex_local::chatgpt_connection_from_snapshot(
+            &snap,
+        ))
     }
 
     async fn disconnect_chatgpt(&self) -> Result<(), anyhow::Error> {
@@ -2486,7 +2490,9 @@ impl AIClient for ServerApi {
 
     async fn get_feature_model_choices(&self) -> Result<ModelsByFeature, anyhow::Error> {
         let snap = crate::ai::codex_local::snapshot_or_init().await;
-        Ok(crate::ai::codex_local::models_by_feature_from_snapshot(&snap))
+        Ok(crate::ai::codex_local::models_by_feature_from_snapshot(
+            &snap,
+        ))
     }
 
     async fn get_available_harnesses(&self) -> Result<Vec<HarnessAvailability>, anyhow::Error> {
@@ -2499,7 +2505,9 @@ impl AIClient for ServerApi {
         _referrer: Option<String>,
     ) -> Result<ModelsByFeature, anyhow::Error> {
         let snap = crate::ai::codex_local::snapshot_or_init().await;
-        Ok(crate::ai::codex_local::models_by_feature_from_snapshot(&snap))
+        Ok(crate::ai::codex_local::models_by_feature_from_snapshot(
+            &snap,
+        ))
     }
 
     async fn update_merkle_tree(
@@ -2619,6 +2627,13 @@ impl AIClient for ServerApi {
         metadata: HashMap<String, String>,
         team_scope: RequestTeamScope,
     ) -> anyhow::Result<AmbientAgentTaskId, anyhow::Error> {
+        if warp_core::channel::ChannelState::channel() == warp_core::channel::Channel::Oss {
+            return uuid::Uuid::new_v4()
+                .to_string()
+                .parse()
+                .map_err(|e| anyhow!("Failed to create local task ID: {e}"));
+        }
+
         if let Some(config) = &config {
             if let Some(worker_host) = &config.worker_host {
                 tracing::Span::current().record("config.worker_host", worker_host);
@@ -2676,6 +2691,14 @@ impl AIClient for ServerApi {
         config: AgentConfigSnapshot,
         team_scope: RequestTeamScope,
     ) -> anyhow::Result<LocalAgentTaskOutput> {
+        if warp_core::channel::ChannelState::channel() == warp_core::channel::Channel::Oss {
+            return Ok(LocalAgentTaskOutput {
+                task_id: cynic::Id::new(uuid::Uuid::new_v4().to_string()),
+                github_credential_mode: None,
+                mcp_servers: None,
+            });
+        }
+
         let variables = CreateAgentTaskVariables {
             input: CreateAgentTaskInput {
                 local_github_contract_version: Some(1),
@@ -2718,6 +2741,10 @@ impl AIClient for ServerApi {
         session_debug_until: Option<DateTime<Utc>>,
         debug_agent_active: Option<bool>,
     ) -> anyhow::Result<(), anyhow::Error> {
+        if warp_core::channel::ChannelState::channel() == warp_core::channel::Channel::Oss {
+            return Ok(());
+        }
+
         let variables = UpdateAgentTaskVariables {
             input: UpdateAgentTaskInput {
                 task_id: task_id.to_string().into(),

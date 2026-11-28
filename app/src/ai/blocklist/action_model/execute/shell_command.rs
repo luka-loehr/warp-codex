@@ -328,6 +328,32 @@ impl ShellCommandExecutor {
                 wait_until_completion,
                 ..
             } => {
+                if let Some(codex_fut) = crate::ai::codex_local::try_execute_parked_command(
+                    &action_id.to_string(),
+                    command,
+                ) {
+                    let cmd_for_res = command.clone();
+                    let block_id =
+                        crate::terminal::model::block::BlockId::from(action_id.to_string());
+                    let start_ts = Some(chrono::Local::now());
+                    drop(model);
+                    return ActionExecution::new_async(
+                        codex_fut,
+                        move |(output, exit_code), _ctx| {
+                            AIAgentActionResultType::RequestCommandOutput(
+                                RequestCommandOutputResult::Completed {
+                                    block_id,
+                                    command: cmd_for_res,
+                                    output,
+                                    exit_code: warp_core::command::ExitCode::from(exit_code),
+                                    start_ts,
+                                    completed_ts: Some(chrono::Local::now()),
+                                },
+                            )
+                        },
+                    );
+                }
+
                 // If another conversation has taken over the agent view since this command
                 // was requested, cancel instead of executing.
                 let is_displaced_by_other_conversation = model

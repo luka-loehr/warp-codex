@@ -1,4 +1,5 @@
 pub mod agent_stream;
+pub mod permissions;
 pub mod rpc;
 pub mod ui;
 
@@ -13,10 +14,15 @@ use warp_cli::agent::Harness;
 use warp_graphql::scalars::time::ServerTimestamp;
 use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
-pub use agent_stream::generate_codex_multi_agent_output;
+pub use agent_stream::{
+    accept_parked_file_change, cancel_parked_action, generate_codex_multi_agent_output,
+    try_execute_parked_command,
+};
+pub use permissions::CodexTurnPermissions;
 pub use rpc::{
-    CodexSnapshot, logout, refresh_all, run_ephemeral_turn, snapshot, snapshot_or_init,
-    spawn_background_refresh, start_chatgpt_login, subscribe_state_changes,
+    CodexSnapshot, logout, refresh_all, run_background_suggestion_turn, run_ephemeral_turn,
+    snapshot, snapshot_or_init, spawn_background_refresh, start_chatgpt_login,
+    subscribe_state_changes,
 };
 
 use crate::ai::credit_availability::{AICreditAvailability, AICreditDenialReason, AICreditSource};
@@ -612,7 +618,7 @@ pub async fn generate_block_title(
         "Return ONLY a concise 3-6 word title (no quotes) summarizing this terminal block.\nCommand: {}\nOutput:\n{out_snippet}",
         req.command
     );
-    let title = run_ephemeral_turn(&prompt, None, None, Some("low"), None)
+    let title = run_background_suggestion_turn(&prompt, None, None, Some("low"), None)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(GenerateBlockTitleResponse { title })
@@ -651,7 +657,7 @@ pub async fn generate_input_suggestions(
         ctx_tail.join("\n---\n"),
         req.history_context.chars().take(1_500).collect::<String>()
     );
-    let raw = run_ephemeral_turn(&prompt, None, None, Some("low"), Some(schema))
+    let raw = run_background_suggestion_turn(&prompt, None, None, Some("low"), Some(schema))
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let parsed: SugOut = serde_json::from_str(&raw)?;
@@ -685,7 +691,7 @@ pub async fn generate_am_suggestions(
         req.exit_code,
         ctx_tail.join("\n")
     );
-    let text = run_ephemeral_turn(&prompt, None, None, Some("low"), None)
+    let text = run_background_suggestion_turn(&prompt, None, None, Some("low"), None)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(GenerateAMQuerySuggestionsResponse {
@@ -704,7 +710,7 @@ pub async fn predict_am_query(
         "Complete this partial coding-agent prompt naturally in one concise sentence (return the full completed sentence, no quotes):\nPartial: {}",
         req.partial_query
     );
-    let suggestion = run_ephemeral_turn(&prompt, None, None, Some("low"), None)
+    let suggestion = run_background_suggestion_turn(&prompt, None, None, Some("low"), None)
         .await
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     Ok(PredictAMQueriesResponse { suggestion })

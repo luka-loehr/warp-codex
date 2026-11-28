@@ -915,10 +915,15 @@ impl Task {
             .added_message_ids
             .extend(messages.iter().map(|m| MessageId::new(m.id.clone())));
 
-        if should_convert_input_messages {
+        if should_convert_input_messages
+            || warp_core::channel::ChannelState::channel() == warp_core::channel::Channel::Oss
+        {
             let user_inputs = user_inputs_from_messages(&messages);
 
             for input in user_inputs.into_iter() {
+                if !should_convert_input_messages && input.action_result().is_none() {
+                    continue;
+                }
                 // If the input is an ActionResult with an action ID that already exists,
                 // replace the existing one (to handle updates to long-running commands).
                 if let Some(action_result) = input.action_result()

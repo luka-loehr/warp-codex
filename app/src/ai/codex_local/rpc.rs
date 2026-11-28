@@ -2,13 +2,19 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 
+use futures::FutureExt as _;
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+const MAX_AGENT_WORKERS: usize = 6;
+const MAX_EPHEMERAL_WORKERS: usize = 2;
+const MAX_CONCURRENT_SUGGESTIONS: usize = 2;
+const CLIENT_VERSION: &str = "0.1.4";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexReasoningOption {
@@ -89,21 +95,72 @@ impl CodexSnapshot {
     }
 }
 
+/// Demultiplexed per-thread event delivered over an unbounded FIFO channel so concurrent turns
+/// never contend on or overflow a shared ring buffer.
 #[derive(Clone, Debug)]
-pub struct ServerNotification {
-    pub method: String,
-    pub params: Value,
+pub enum ThreadEvent {
+    Notification {
+        method: String,
+        params: Value,
+    },
+    ServerRequest {
+        id: Value,
+        method: String,
+        params: Value,
+    },
 }
+
+/// RAII guard tracking an active or parked turn on a `CodexClient` worker so parallel Agent tabs
+/// and subagents dynamically scale up additional `codex app-server` workers when busy.
+pub struct ActiveTurnGuard {
+    client: Arc<CodexClient>,
+}
+
+impl ActiveTurnGuard {
+    pub fn new(client: Arc<CodexClient>) -> Self {
+        client.active_turns.fetch_add(1, Ordering::SeqCst);
+        Self { client }
+    }
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        self.client.active_turns.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Per-`threadId` subscription handle that automatically unregisters itself when dropped.
+pub struct ThreadSubscription {
+    client: Arc<CodexClient>,
+    thread_id: String,
+    sub_id: u64,
+    pub rx: async_channel::Receiver<ThreadEvent>,
+}
+
+impl Drop for ThreadSubscription {
+    fn drop(&mut self) {
+        self.client.unsubscribe_thread(&self.thread_id, self.sub_id);
+    }
+}
+
+type ThreadSubList = Vec<(u64, async_channel::Sender<ThreadEvent>)>;
 
 static SNAPSHOT: OnceLock<RwLock<CodexSnapshot>> = OnceLock::new();
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
-static CONNECT_LOCK: OnceLock<futures::lock::Mutex<()>> = OnceLock::new();
+static CONTROL_CONNECT_LOCK: OnceLock<futures::lock::Mutex<()>> = OnceLock::new();
+static AGENT_POOL_LOCK: OnceLock<futures::lock::Mutex<()>> = OnceLock::new();
+static EPHEMERAL_POOL_LOCK: OnceLock<futures::lock::Mutex<()>> = OnceLock::new();
 static REFRESH_LOCK: OnceLock<futures::lock::Mutex<()>> = OnceLock::new();
 static STATE_BROADCAST: OnceLock<(
     async_broadcast::Sender<()>,
     async_broadcast::InactiveReceiver<()>,
 )> = OnceLock::new();
-static CLIENT: OnceLock<Mutex<Option<Arc<CodexClient>>>> = OnceLock::new();
+
+static CONTROL_CLIENT: OnceLock<Mutex<Option<Arc<CodexClient>>>> = OnceLock::new();
+static AGENT_POOL: OnceLock<Mutex<Vec<Arc<CodexClient>>>> = OnceLock::new();
+static EPHEMERAL_POOL: OnceLock<Mutex<Vec<Arc<CodexClient>>>> = OnceLock::new();
+static THREAD_AFFINITY: OnceLock<Mutex<HashMap<String, Weak<CodexClient>>>> = OnceLock::new();
+static SUGGESTIONS_IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
 
 pub fn snapshot() -> CodexSnapshot {
     SNAPSHOT
@@ -386,13 +443,15 @@ pub struct CodexClient {
     stdin: Mutex<ChildStdin>,
     child: Mutex<Child>,
     next_id: AtomicU64,
+    next_sub_id: AtomicU64,
     pending: Arc<Mutex<HashMap<u64, async_channel::Sender<Result<Value, String>>>>>,
-    notifications: async_broadcast::InactiveReceiver<ServerNotification>,
-    alive: Arc<std::sync::atomic::AtomicBool>,
+    thread_subs: Arc<Mutex<HashMap<String, ThreadSubList>>>,
+    alive: Arc<AtomicBool>,
+    pub(crate) active_turns: AtomicUsize,
 }
 
 impl CodexClient {
-    fn spawn_new() -> Result<Arc<Self>, String> {
+    fn spawn_new(enable_user_input_tool: bool) -> Result<Arc<Self>, String> {
         let bin = find_codex_binary().ok_or_else(|| {
             "Codex CLI (`codex`) was not found on PATH. Install it with `npm i -g @openai/codex` or `brew install codex`.".to_owned()
         })?;
@@ -405,8 +464,11 @@ impl CodexClient {
         });
 
         let mut cmd = Command::new(&bin);
-        cmd.arg("app-server")
-            .stdin(Stdio::piped())
+        cmd.arg("app-server");
+        if enable_user_input_tool {
+            cmd.args(["--enable", "default_mode_request_user_input"]);
+        }
+        cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
@@ -428,17 +490,19 @@ impl CodexClient {
 
         let pending: Arc<Mutex<HashMap<u64, async_channel::Sender<Result<Value, String>>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let (mut notif_tx, notif_rx) = async_broadcast::broadcast(512);
-        notif_tx.set_overflow(true);
-        let alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let thread_subs: Arc<Mutex<HashMap<String, ThreadSubList>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let alive = Arc::new(AtomicBool::new(true));
 
         let client = Arc::new(Self {
             stdin: Mutex::new(stdin),
             child: Mutex::new(child),
             next_id: AtomicU64::new(1),
+            next_sub_id: AtomicU64::new(1),
             pending: pending.clone(),
-            notifications: notif_rx.deactivate(),
+            thread_subs: thread_subs.clone(),
             alive: alive.clone(),
+            active_turns: AtomicUsize::new(0),
         });
 
         if let Some(err_pipe) = stderr {
@@ -456,6 +520,7 @@ impl CodexClient {
         }
 
         let client_weak = Arc::downgrade(&client);
+        let subs_for_reader = thread_subs.clone();
         std::thread::Builder::new()
             .name("codex-app-server-stdout".to_owned())
             .spawn(move || {
@@ -478,8 +543,15 @@ impl CodexClient {
                         msg.get("id").cloned(),
                         msg.get("method").and_then(Value::as_str),
                     ) {
-                        if let Some(strong) = client_weak.upgrade() {
-                            handle_server_request(&strong, req_id, method, &msg["params"]);
+                        let params = msg.get("params").cloned().unwrap_or(Value::Null);
+                        let delivered = dispatch_server_request_to_thread(
+                            &subs_for_reader,
+                            &req_id,
+                            method,
+                            &params,
+                        );
+                        if !delivered && let Some(strong) = client_weak.upgrade() {
+                            handle_unclaimed_server_request(&strong, req_id, method);
                         }
                         continue;
                     }
@@ -509,10 +581,7 @@ impl CodexClient {
                     if let Some(method) = msg.get("method").and_then(Value::as_str) {
                         let params = msg.get("params").cloned().unwrap_or(Value::Null);
                         apply_global_notification(method, &params);
-                        let _ = notif_tx.try_broadcast(ServerNotification {
-                            method: method.to_owned(),
-                            params,
-                        });
+                        dispatch_notification_to_thread(&subs_for_reader, method, params);
                     }
                 }
 
@@ -524,9 +593,31 @@ impl CodexClient {
                         ));
                     }
                 }
+                if let Ok(mut subs) = subs_for_reader.lock() {
+                    subs.clear();
+                }
             })
             .map_err(|e| format!("Failed to spawn Codex stdout reader thread: {e}"))?;
 
+        Ok(client)
+    }
+
+    async fn spawn_and_initialize(enable_user_input_tool: bool) -> Result<Arc<Self>, String> {
+        let client =
+            blocking::unblock(move || CodexClient::spawn_new(enable_user_input_tool)).await?;
+        let init_params = json!({
+            "clientInfo": {
+                "name": "warp-codex",
+                "title": "Warp Codex",
+                "version": CLIENT_VERSION,
+            },
+            "capabilities": {
+                "experimentalApi": true,
+                "requestAttestation": false,
+            }
+        });
+        client.call("initialize", init_params).await?;
+        client.write_raw(&json!({ "method": "initialized" }))?;
         Ok(client)
     }
 
@@ -534,8 +625,45 @@ impl CodexClient {
         self.alive.load(Ordering::SeqCst)
     }
 
-    pub fn subscribe(&self) -> async_broadcast::Receiver<ServerNotification> {
-        self.notifications.activate_cloned()
+    pub fn active_turn_count(&self) -> usize {
+        self.active_turns.load(Ordering::SeqCst)
+    }
+
+    /// Registers an unbounded FIFO channel receiving all notifications and server-to-client
+    /// approval/input requests scoped to `thread_id`.
+    pub fn subscribe_thread(self: &Arc<Self>, thread_id: &str) -> ThreadSubscription {
+        let sub_id = self.next_sub_id.fetch_add(1, Ordering::SeqCst);
+        let (tx, rx) = async_channel::unbounded();
+        if let Ok(mut map) = self.thread_subs.lock() {
+            map.entry(thread_id.to_owned())
+                .or_default()
+                .push((sub_id, tx));
+        }
+        ThreadSubscription {
+            client: self.clone(),
+            thread_id: thread_id.to_owned(),
+            sub_id,
+            rx,
+        }
+    }
+
+    fn unsubscribe_thread(&self, thread_id: &str, sub_id: u64) {
+        if let Ok(mut map) = self.thread_subs.lock()
+            && let Some(list) = map.get_mut(thread_id)
+        {
+            list.retain(|(id, _)| *id != sub_id);
+            if list.is_empty() {
+                map.remove(thread_id);
+            }
+        }
+    }
+
+    pub fn reply_to_server_request(&self, id: Value, result: Value) -> Result<(), String> {
+        self.write_raw(&json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "result": result,
+        }))
     }
 
     pub fn write_raw(&self, payload: &Value) -> Result<(), String> {
@@ -591,17 +719,90 @@ impl Drop for CodexClient {
     }
 }
 
-fn handle_server_request(client: &CodexClient, id: Value, method: &str, params: &Value) {
+fn extract_thread_id(params: &Value) -> Option<&str> {
+    params
+        .get("threadId")
+        .and_then(Value::as_str)
+        .or_else(|| {
+            params
+                .get("thread")
+                .and_then(|t| t.get("id"))
+                .and_then(Value::as_str)
+        })
+        .or_else(|| params.get("conversationId").and_then(Value::as_str))
+        .filter(|s| !s.is_empty())
+}
+
+fn dispatch_notification_to_thread(
+    subs: &Mutex<HashMap<String, ThreadSubList>>,
+    method: &str,
+    params: Value,
+) {
+    let Some(tid) = extract_thread_id(&params).map(str::to_owned) else {
+        return;
+    };
+    let Ok(mut map) = subs.lock() else {
+        return;
+    };
+    let Some(list) = map.get_mut(&tid) else {
+        return;
+    };
+    let event = ThreadEvent::Notification {
+        method: method.to_owned(),
+        params,
+    };
+    list.retain(|(_, tx)| tx.send_blocking(event.clone()).is_ok());
+    if list.is_empty() {
+        map.remove(&tid);
+    }
+}
+
+fn dispatch_server_request_to_thread(
+    subs: &Mutex<HashMap<String, ThreadSubList>>,
+    id: &Value,
+    method: &str,
+    params: &Value,
+) -> bool {
+    let Some(tid) = extract_thread_id(params) else {
+        return false;
+    };
+    let Ok(mut map) = subs.lock() else {
+        return false;
+    };
+    let Some(list) = map.get_mut(tid) else {
+        return false;
+    };
+    // Route approval/input requests to the latest active listener for this thread.
+    while let Some((_, tx)) = list.last() {
+        let ev = ThreadEvent::ServerRequest {
+            id: id.clone(),
+            method: method.to_owned(),
+            params: params.clone(),
+        };
+        if tx.send_blocking(ev).is_ok() {
+            return true;
+        }
+        list.pop();
+    }
+    map.remove(tid);
+    false
+}
+
+/// Safe fallback for any server-to-client request whose thread has no active turn listener (e.g.
+/// after cancellation or on an ephemeral read-only turn): declines execution rather than running
+/// unapproved commands behind the user's back.
+fn handle_unclaimed_server_request(client: &CodexClient, id: Value, method: &str) {
     let result = match method {
         "item/commandExecution/requestApproval"
         | "item/fileChange/requestApproval"
         | "execCommandApproval"
-        | "applyPatchApproval" => json!({ "decision": "accept" }),
+        | "applyPatchApproval" => json!({ "decision": "decline" }),
         "item/permissions/requestApproval" => json!({
-            "permissions": params.get("permissions").cloned().unwrap_or_else(|| json!({})),
-            "scope": "session",
+            "permissions": {},
+            "scope": "turn",
         }),
         "item/tool/requestUserInput" => json!({ "answers": {} }),
+        "mcpServer/elicitation/request" => json!({ "action": "decline" }),
         _ => {
             let _ = client.write_raw(&json!({
                 "jsonrpc": "2.0",
@@ -614,11 +815,7 @@ fn handle_server_request(client: &CodexClient, id: Value, method: &str, params: 
             return;
         }
     };
-    let _ = client.write_raw(&json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "result": result,
-    }));
+    let _ = client.reply_to_server_request(id, result);
 }
 
 fn apply_global_notification(method: &str, params: &Value) {
@@ -675,44 +872,181 @@ fn apply_global_notification(method: &str, params: &Value) {
     }
 }
 
+/// Connects or returns the dedicated control `CodexClient` used for auth, model discovery, and
+/// rate-limit snapshots so UI metadata calls never contend with active Agent streams.
 pub async fn get_or_connect() -> Result<Arc<CodexClient>, String> {
-    let _connect_guard = CONNECT_LOCK
+    let _guard = CONTROL_CONNECT_LOCK
         .get_or_init(|| futures::lock::Mutex::new(()))
         .lock()
         .await;
     let existing = {
-        let slot = CLIENT.get_or_init(|| Mutex::new(None));
+        let slot = CONTROL_CLIENT.get_or_init(|| Mutex::new(None));
         let guard = slot
             .lock()
-            .map_err(|_| "Codex client lock poisoned".to_owned())?;
+            .map_err(|_| "Codex control lock poisoned".to_owned())?;
         guard.clone().filter(|c| c.is_alive())
     };
     if let Some(client) = existing {
         return Ok(client);
     }
 
-    let client = blocking::unblock(CodexClient::spawn_new).await?;
-    let init_params = json!({
-        "clientInfo": {
-            "name": "warp-codex",
-            "title": "Warp Codex",
-            "version": "0.1.3",
-        },
-        "capabilities": {
-            "experimentalApi": true,
-            "requestAttestation": false,
-        }
-    });
-    client.call("initialize", init_params).await?;
-    client.write_raw(&json!({ "method": "initialized" }))?;
-
+    let client = CodexClient::spawn_and_initialize(false).await?;
     {
-        let slot = CLIENT.get_or_init(|| Mutex::new(None));
+        let slot = CONTROL_CLIENT.get_or_init(|| Mutex::new(None));
         if let Ok(mut guard) = slot.lock() {
             *guard = Some(client.clone());
         }
     }
     Ok(client)
+}
+
+/// Acquires an Agent Mode worker from the dynamic multi-process pool (`1..=MAX_AGENT_WORKERS`).
+/// - Existing conversations reuse their sticky worker when alive (`THREAD_AFFINITY`) for instant
+///   in-memory resume, falling back to any healthy worker (`thread/resume` reloads rollout state).
+/// - Parallel conversations automatically spawn new `codex app-server` worker processes whenever
+///   all existing workers have turns in flight (up to `MAX_AGENT_WORKERS`), then load-balance
+///   across the least-loaded worker.
+pub async fn acquire_agent_client(
+    existing_thread_id: Option<&str>,
+) -> Result<(Arc<CodexClient>, ActiveTurnGuard), String> {
+    let _pool_guard = AGENT_POOL_LOCK
+        .get_or_init(|| futures::lock::Mutex::new(()))
+        .lock()
+        .await;
+
+    if let Some(tid) = existing_thread_id {
+        let pinned = THREAD_AFFINITY
+            .get_or_init(|| Mutex::new(HashMap::new()))
+            .lock()
+            .ok()
+            .and_then(|mut map| {
+                let upgraded = map.get(tid).and_then(Weak::upgrade);
+                if upgraded.as_ref().is_none_or(|c| !c.is_alive()) {
+                    map.remove(tid);
+                    None
+                } else {
+                    upgraded
+                }
+            });
+        if let Some(client) = pinned
+            && client.active_turn_count() == 0
+        {
+            let guard = ActiveTurnGuard::new(client.clone());
+            return Ok((client, guard));
+        }
+    }
+
+    let pool_mutex = AGENT_POOL.get_or_init(|| Mutex::new(Vec::new()));
+    let (idle_choice, current_len, least_busy) = {
+        let mut pool = pool_mutex
+            .lock()
+            .map_err(|_| "Codex agent pool lock poisoned".to_owned())?;
+        pool.retain(|c| c.is_alive());
+        let idle = pool.iter().find(|c| c.active_turn_count() == 0).cloned();
+        let least = pool.iter().min_by_key(|c| c.active_turn_count()).cloned();
+        (idle, pool.len(), least)
+    };
+
+    if let Some(client) = idle_choice {
+        let guard = ActiveTurnGuard::new(client.clone());
+        return Ok((client, guard));
+    }
+
+    if current_len < MAX_AGENT_WORKERS {
+        let client = CodexClient::spawn_and_initialize(true).await?;
+        let guard = ActiveTurnGuard::new(client.clone());
+        if let Ok(mut pool) = pool_mutex.lock() {
+            pool.push(client.clone());
+        }
+        return Ok((client, guard));
+    }
+
+    if let Some(client) = least_busy {
+        let guard = ActiveTurnGuard::new(client.clone());
+        return Ok((client, guard));
+    }
+
+    let client = CodexClient::spawn_and_initialize(true).await?;
+    let guard = ActiveTurnGuard::new(client.clone());
+    if let Ok(mut pool) = pool_mutex.lock() {
+        pool.push(client.clone());
+    }
+    Ok((client, guard))
+}
+
+pub fn bind_thread_affinity(thread_id: &str, client: &Arc<CodexClient>) {
+    if thread_id.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = THREAD_AFFINITY
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+    {
+        map.retain(|_, w| w.strong_count() > 0);
+        map.insert(thread_id.to_owned(), Arc::downgrade(client));
+    }
+}
+
+async fn acquire_ephemeral_client() -> Result<(Arc<CodexClient>, ActiveTurnGuard), String> {
+    let _pool_guard = EPHEMERAL_POOL_LOCK
+        .get_or_init(|| futures::lock::Mutex::new(()))
+        .lock()
+        .await;
+
+    let pool_mutex = EPHEMERAL_POOL.get_or_init(|| Mutex::new(Vec::new()));
+    let (idle_choice, current_len, least_busy) = {
+        let mut pool = pool_mutex
+            .lock()
+            .map_err(|_| "Codex ephemeral pool lock poisoned".to_owned())?;
+        pool.retain(|c| c.is_alive());
+        let idle = pool.iter().find(|c| c.active_turn_count() == 0).cloned();
+        let least = pool.iter().min_by_key(|c| c.active_turn_count()).cloned();
+        (idle, pool.len(), least)
+    };
+
+    if let Some(client) = idle_choice {
+        let guard = ActiveTurnGuard::new(client.clone());
+        return Ok((client, guard));
+    }
+
+    if current_len < MAX_EPHEMERAL_WORKERS {
+        let client = CodexClient::spawn_and_initialize(false).await?;
+        let guard = ActiveTurnGuard::new(client.clone());
+        if let Ok(mut pool) = pool_mutex.lock() {
+            pool.push(client.clone());
+        }
+        return Ok((client, guard));
+    }
+
+    if let Some(client) = least_busy {
+        let guard = ActiveTurnGuard::new(client.clone());
+        return Ok((client, guard));
+    }
+
+    let client = CodexClient::spawn_and_initialize(false).await?;
+    let guard = ActiveTurnGuard::new(client.clone());
+    if let Ok(mut pool) = pool_mutex.lock() {
+        pool.push(client.clone());
+    }
+    Ok((client, guard))
+}
+
+fn reset_worker_pools() {
+    if let Some(pool) = AGENT_POOL.get()
+        && let Ok(mut guard) = pool.lock()
+    {
+        guard.clear();
+    }
+    if let Some(pool) = EPHEMERAL_POOL.get()
+        && let Ok(mut guard) = pool.lock()
+    {
+        guard.clear();
+    }
+    if let Some(aff) = THREAD_AFFINITY.get()
+        && let Ok(mut guard) = aff.lock()
+    {
+        guard.clear();
+    }
 }
 
 pub fn spawn_background_refresh() {
@@ -1003,12 +1337,42 @@ pub async fn start_device_code_login() -> Result<(String, String), String> {
 pub async fn logout() -> Result<(), String> {
     let client = get_or_connect().await?;
     client.call("account/logout", json!({})).await?;
+    reset_worker_pools();
     let _ = refresh_all().await;
     Ok(())
 }
 
-/// Runs a lightweight, read-only `ephemeral: true` turn on `codex app-server` for inline Warp AI
-/// features (command search, ghost-text suggestions, commit messages, block titles, dialogue).
+struct SuggestionSlotGuard;
+
+impl Drop for SuggestionSlotGuard {
+    fn drop(&mut self) {
+        SUGGESTIONS_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Throttled wrapper around `run_ephemeral_turn` for non-interactive background suggestions
+/// (ghost-text command completion, follow-up query chips, block titles) so rapid typing never
+/// floods Codex or contends with user-initiated turns.
+pub async fn run_background_suggestion_turn(
+    prompt: &str,
+    cwd: Option<&Path>,
+    model: Option<&str>,
+    effort: Option<&str>,
+    output_schema: Option<Value>,
+) -> Result<String, String> {
+    if snapshot().rate_limit_reached {
+        return Err("Codex rate limit reached".to_owned());
+    }
+    let prev = SUGGESTIONS_IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+    let _slot = SuggestionSlotGuard;
+    if prev >= MAX_CONCURRENT_SUGGESTIONS {
+        return Err("Background suggestion throttled".to_owned());
+    }
+    run_ephemeral_turn(prompt, cwd, model, effort, output_schema).await
+}
+
+/// Runs a lightweight, read-only `ephemeral: true` turn on the dedicated ephemeral worker pool for
+/// inline Warp AI features (`#` command search, AI dialogue, code review, workflow metadata).
 pub async fn run_ephemeral_turn(
     prompt: &str,
     cwd: Option<&Path>,
@@ -1016,8 +1380,7 @@ pub async fn run_ephemeral_turn(
     effort: Option<&str>,
     output_schema: Option<Value>,
 ) -> Result<String, String> {
-    let client = get_or_connect().await?;
-    let mut rx = client.subscribe();
+    let (client, _turn_guard) = acquire_ephemeral_client().await?;
 
     let cwd_str = cwd
         .map(|p| p.to_string_lossy().into_owned())
@@ -1043,6 +1406,9 @@ pub async fn run_ephemeral_turn(
         .as_str()
         .ok_or_else(|| "Codex thread/start returned no thread id".to_owned())?
         .to_owned();
+
+    // Register per-thread subscription BEFORE `turn/start` so zero notifications are missed.
+    let sub = client.subscribe_thread(&thread_id);
 
     let mut turn_params = json!({
         "threadId": thread_id,
@@ -1071,50 +1437,69 @@ pub async fn run_ephemeral_turn(
         .unwrap_or_default()
         .to_owned();
 
-    let deadline = std::time::Instant::now() + Duration::from_secs(45);
+    let mut timeout = async_io::Timer::after(Duration::from_secs(45)).fuse();
     let mut streamed = String::new();
     let mut completed_text: Option<String> = None;
 
-    while std::time::Instant::now() < deadline {
-        let Ok(notif) = rx.recv().await else {
-            break;
+    loop {
+        let ev = futures::select! {
+            _ = timeout => {
+                let _ = client
+                    .call(
+                        "turn/interrupt",
+                        json!({
+                            "threadId": thread_id,
+                            "turnId": turn_id,
+                        }),
+                    )
+                    .await;
+                return Err("Codex ephemeral request timed out".to_owned());
+            }
+            maybe_ev = sub.rx.recv().fuse() => {
+                match maybe_ev {
+                    Ok(ev) => ev,
+                    Err(_) => break,
+                }
+            }
         };
-        let p_tid = notif.params["threadId"].as_str().unwrap_or_default();
-        if p_tid != thread_id {
-            continue;
-        }
-        match notif.method.as_str() {
-            "item/agentMessage/delta" => {
-                if let Some(delta) = notif.params["delta"].as_str() {
-                    streamed.push_str(delta);
-                }
+
+        match ev {
+            ThreadEvent::ServerRequest { id, method, .. } => {
+                handle_unclaimed_server_request(&client, id, &method);
             }
-            "item/completed" => {
-                let item = &notif.params["item"];
-                if item["type"].as_str() == Some("agentMessage")
-                    && let Some(text) = item["text"].as_str()
-                {
-                    completed_text = Some(text.to_owned());
+            ThreadEvent::Notification { method, params } => match method.as_str() {
+                "item/agentMessage/delta" => {
+                    if let Some(delta) = params["delta"].as_str() {
+                        streamed.push_str(delta);
+                    }
                 }
-            }
-            "turn/completed" => {
-                let t = &notif.params["turn"];
-                if !turn_id.is_empty()
-                    && let Some(done_id) = t["id"].as_str()
-                    && done_id != turn_id
-                {
-                    continue;
+                "item/completed" => {
+                    let item = &params["item"];
+                    if item["type"].as_str() == Some("agentMessage")
+                        && let Some(text) = item["text"].as_str()
+                    {
+                        completed_text = Some(text.to_owned());
+                    }
                 }
-                if t["status"].as_str() == Some("failed") {
-                    let msg = t["error"]["message"]
-                        .as_str()
-                        .unwrap_or("Codex turn failed")
-                        .to_owned();
-                    return Err(msg);
+                "turn/completed" => {
+                    let t = &params["turn"];
+                    if !turn_id.is_empty()
+                        && let Some(done_id) = t["id"].as_str()
+                        && done_id != turn_id
+                    {
+                        continue;
+                    }
+                    if t["status"].as_str() == Some("failed") {
+                        let msg = t["error"]["message"]
+                            .as_str()
+                            .unwrap_or("Codex turn failed")
+                            .to_owned();
+                        return Err(msg);
+                    }
+                    break;
                 }
-                break;
-            }
-            _ => {}
+                _ => {}
+            },
         }
     }
 

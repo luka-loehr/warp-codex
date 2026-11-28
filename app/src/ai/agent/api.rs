@@ -186,6 +186,8 @@ pub struct RequestParams {
     pub parent_agent_id: Option<String>,
     /// The display name for this agent (e.g. "Agent 1"), assigned by the orchestrator.
     pub agent_name: Option<String>,
+    /// Snapshot of Warp's active execution profile & auto-approve state for local Codex turns.
+    pub codex_permissions: Option<crate::ai::codex_local::CodexTurnPermissions>,
 }
 
 pub type Event = Result<warp_multi_agent_api::ResponseEvent, Arc<AIApiError>>;
@@ -248,6 +250,7 @@ impl RequestParams {
             supported_tools_override: None,
             parent_agent_id: None,
             agent_name: None,
+            codex_permissions: None,
         }
     }
 
@@ -420,10 +423,26 @@ impl RequestParams {
         // server-side, drop the override; otherwise clamp it to the model's
         // current `[min, max]` range. This closes the window between an
         // in-flight model metadata refresh and the next request.
-        let context_window_limit = AIExecutionProfilesModel::as_ref(app)
-            .active_profile(terminal_view_id, app)
+        let active_profile_entry =
+            AIExecutionProfilesModel::as_ref(app).active_profile(terminal_view_id, app);
+        let context_window_limit = active_profile_entry
             .data()
             .context_window_limit_for_request(app);
+        let autoexecute_any_action = crate::BlocklistAIHistoryModel::as_ref(app)
+            .conversation(&conversation.id)
+            .is_some_and(|c| c.autoexecute_any_action())
+            || app_execution_mode.is_autonomous();
+        let codex_permissions = Some(crate::ai::codex_local::CodexTurnPermissions {
+            autoexecute_any_action,
+            bypass_user_denylist_on_auto_approve: *ai_settings
+                .auto_approve_bypasses_command_denylist,
+            is_sandboxed: app_execution_mode.is_sandboxed(),
+            profile: BlocklistAIPermissions::as_ref(app).permissions_profile_for_id(
+                active_profile_entry.id(),
+                scope,
+                app,
+            ),
+        });
 
         Self {
             input: request_input.all_inputs().cloned().collect(),
@@ -460,6 +479,7 @@ impl RequestParams {
             supported_tools_override: request_input.supported_tools_override.clone(),
             parent_agent_id: None,
             agent_name: None,
+            codex_permissions,
         }
     }
 }
