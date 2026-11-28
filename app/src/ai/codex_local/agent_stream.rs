@@ -1649,6 +1649,7 @@ fn extract_turn_inputs(params: &RequestParams) -> ExtractedTurnInputs {
             params
                 .session_context
                 .current_working_directory()
+                .as_ref()
                 .map(PathBuf::from)
         })
         .or_else(|| std::env::current_dir().ok())
