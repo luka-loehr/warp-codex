@@ -157,3 +157,30 @@ fn quota_reset_labels_do_not_jitter_on_unused_or_boundary_windows() {
     snap_a.five_hour.as_mut().unwrap().used_percent = 12.0;
     assert!(!snapshots_meaningfully_equal(&snap_a, &snap_b));
 }
+
+#[test]
+fn codex_model_spec_populates_all_bars_and_scales_with_effort() {
+    let sol_low = super::codex_model_spec("gpt-6.2-sol", "low");
+    let sol_high = super::codex_model_spec("gpt-6.2-sol", "high");
+    let sol_ultra = super::codex_model_spec("gpt-6.2-sol", "ultra");
+    let astra_low = super::codex_model_spec("gpt-6.2-astra", "low");
+    let luna_med = super::codex_model_spec("gpt-6-luna", "medium");
+
+    assert!(sol_low.quality < sol_high.quality && sol_high.quality < sol_ultra.quality);
+    assert!(sol_low.speed > sol_high.speed && sol_high.speed > sol_ultra.speed);
+    assert!(sol_low.cost < sol_high.cost && sol_high.cost < sol_ultra.cost);
+    assert!(astra_low.quality > sol_low.quality);
+    assert!(luna_med.speed > astra_low.speed && luna_med.cost < astra_low.cost);
+
+    let snap = CodexSnapshot::default();
+    let models = super::models_by_feature_from_snapshot(&snap);
+    for slug in ["gpt-5.4", "gpt-5.4::high", "gpt-5.3-codex"] {
+        let info = models
+            .agent_mode
+            .info_for_id(&crate::ai::llms::LLMId::from(slug))
+            .expect("expected model entry");
+        assert!(info.spec.is_some());
+        assert!(info.description.is_some());
+        assert!(info.context_window.max >= 272_000);
+    }
+}

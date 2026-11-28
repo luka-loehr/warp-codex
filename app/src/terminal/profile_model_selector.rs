@@ -2156,7 +2156,7 @@ impl ProfileModelSelector {
         let theme = appearance.theme();
         let header = self.render_model_spec_header(
             "Model Specs".to_string(),
-            "Warp’s benchmarks for how well a model performs in our harness, the rate at which it consumes credits, and task speed.".to_string(),
+            "Relative capability, response speed, and local Codex plan quota impact.".to_string(),
             app,
         );
         let spec = self.render_all_model_spec_values(
@@ -2200,7 +2200,7 @@ impl ProfileModelSelector {
             ),
             ModelSpecSidecarKind::Reasoning => (
                 "Reasoning level",
-                "Increased reasoning levels consume more credits and have higher latency, but higher performance for complicated tasks.",
+                "Higher reasoning levels use more plan quota and take longer, with stronger performance on complex tasks.",
             ),
         };
 

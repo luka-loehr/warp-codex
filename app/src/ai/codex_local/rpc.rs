@@ -696,7 +696,7 @@ pub async fn get_or_connect() -> Result<Arc<CodexClient>, String> {
         "clientInfo": {
             "name": "warp-codex",
             "title": "Warp Codex",
-            "version": "0.1.2",
+            "version": "0.1.3",
         },
         "capabilities": {
             "experimentalApi": true,

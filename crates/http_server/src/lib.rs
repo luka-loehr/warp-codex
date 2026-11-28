@@ -74,7 +74,8 @@ impl HttpServer {
             Channel::Dev => PORT_BASE + 2,
             Channel::Local => PORT_BASE + 3,
             Channel::Integration => PORT_BASE + 4,
-            Channel::Oss => PORT_BASE + 5,
+            // Dedicated port for WarpCodex so it never conflicts with Warp or upstream warp-oss.
+            Channel::Oss => 9289,
         }
     }
 }

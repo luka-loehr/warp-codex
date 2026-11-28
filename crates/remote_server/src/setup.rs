@@ -346,11 +346,7 @@ pub fn remote_server_dir() -> String {
         Channel::Preview => ".warp-preview",
         Channel::Dev | Channel::Integration => ".warp-dev",
         Channel::Local => ".warp-local",
-        Channel::Oss => {
-            // TODO(alokedesai): need to figure out how remote server works with warp-oss
-            // For now, return what Dev returns.
-            ".warp-dev"
-        }
+        Channel::Oss => ".warp-codex",
     };
     format!("~/{warp_dir}/remote-server")
 }

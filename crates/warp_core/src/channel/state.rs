@@ -37,13 +37,13 @@ pub struct ChannelState {
 impl ChannelState {
     pub fn init() -> Self {
         let channel = Channel::Oss;
-        let app_id = AppId::new("dev", "warp", "WarpOss");
+        let app_id = AppId::new("com", "lukaloehr", "WarpCodex");
         Self {
             channel,
             additional_features: Default::default(),
             config: ChannelConfig {
                 app_id,
-                logfile_name: "".into(),
+                logfile_name: "warp-codex.log".into(),
                 server_config: WarpServerConfig::production(),
                 oz_config: OzConfig::production(),
                 telemetry_config: None,

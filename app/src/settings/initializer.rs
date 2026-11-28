@@ -104,7 +104,9 @@ impl SettingsInitializer {
         // containing this logic.
         //
         // TODO(zachbai): Remove this approximately 6 weeks from 2/5/26.
-        if FeatureFlag::AgentView.is_enabled() {
+        if FeatureFlag::AgentView.is_enabled()
+            && warp_core::channel::ChannelState::channel() != warp_core::channel::Channel::Oss
+        {
             AISettings::handle(ctx).update(ctx, |ai_settings, ctx| {
                 if ai_settings
                     .nld_in_terminal_enabled_internal

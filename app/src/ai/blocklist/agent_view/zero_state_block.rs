@@ -426,7 +426,14 @@ impl View for AgentViewZeroStateBlock {
             }
 
             HeaderProps {
-                title: "New Warp Agent conversation".into(),
+                title: if matches!(
+                    warp_core::channel::ChannelState::channel(),
+                    warp_core::channel::Channel::Oss
+                ) {
+                    "New WarpCodex Agent conversation".into()
+                } else {
+                    "New Warp Agent conversation".into()
+                },
                 description: AgentViewDescription::PlainText(vec![local_description.into()]),
                 icon: IconWithStatusVariant::OzAgent {
                     status: None,

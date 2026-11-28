@@ -27,7 +27,7 @@ use crate::ai::generate_code_review_content::api::{
 use crate::ai::get_relevant_files::api::{GetRelevantFiles, GetRelevantFilesResponse};
 use crate::ai::harness_availability::{HarnessAvailability, HarnessModelInfo};
 use crate::ai::llms::{
-    AvailableLLMs, LLMContextWindow, LLMId, LLMInfo, LLMPreferences, LLMUsageMetadata,
+    AvailableLLMs, LLMContextWindow, LLMId, LLMInfo, LLMPreferences, LLMSpec, LLMUsageMetadata,
     ModelsByFeature,
 };
 use crate::ai::predict::generate_ai_input_suggestions::{
@@ -169,6 +169,66 @@ fn format_effort_label(effort: &str) -> &'static str {
     }
 }
 
+pub(crate) fn codex_model_spec(slug: &str, effort: &str) -> LLMSpec {
+    let lower = slug.to_ascii_lowercase();
+    let gen_delta: f32 = if lower.contains("6.2") {
+        0.03
+    } else if lower.contains("6.1") {
+        0.01
+    } else if lower.contains("5.6") || lower.contains("5.3") || lower.contains("5.2") {
+        -0.04
+    } else {
+        0.0
+    };
+
+    let (base_quality, base_speed, base_cost): (f32, f32, f32) =
+        if lower.contains("astra") || lower.contains("-pro") || lower.ends_with("pro") {
+            (0.90 + gen_delta, 0.68, 0.56)
+        } else if lower.contains("terra") {
+            (0.78 + gen_delta, 0.86, 0.28)
+        } else if lower.contains("luna")
+            || lower.contains("mini")
+            || lower.contains("spark")
+            || lower.contains("nano")
+        {
+            (0.66 + gen_delta, 0.94, 0.16)
+        } else {
+            // Sol / Codex / GPT-5.4 balanced flagship coding family
+            (0.83 + gen_delta, 0.85, 0.34)
+        };
+
+    let (q_delta, s_delta, c_delta): (f32, f32, f32) = match effort {
+        "none" | "minimal" => (-0.10, 0.10, -0.10),
+        "low" => (-0.05, 0.08, -0.08),
+        "medium" | "" => (0.0, 0.0, 0.0),
+        "high" => (0.04, -0.12, 0.14),
+        "xhigh" => (0.07, -0.24, 0.26),
+        "max" => (0.09, -0.34, 0.36),
+        "ultra" => (0.11, -0.42, 0.44),
+        _ => (0.0, 0.0, 0.0),
+    };
+
+    LLMSpec {
+        quality: (base_quality + q_delta).clamp(0.08, 0.99),
+        speed: (base_speed + s_delta).clamp(0.08, 0.99),
+        cost: (base_cost + c_delta).clamp(0.08, 0.99),
+    }
+}
+
+fn codex_context_window(slug: &str) -> LLMContextWindow {
+    let max = if slug.to_ascii_lowercase().contains("gpt-6") {
+        400_000
+    } else {
+        272_000
+    };
+    LLMContextWindow {
+        is_configurable: false,
+        min: 32_000,
+        max,
+        default_max: max,
+    }
+}
+
 pub fn models_by_feature_from_snapshot(snap: &CodexSnapshot) -> ModelsByFeature {
     let source = if snap.models.is_empty() {
         rpc::fallback_codex_models()
@@ -184,6 +244,23 @@ pub fn models_by_feature_from_snapshot(snap: &CodexSnapshot) -> ModelsByFeature 
         if m.is_default && default_id.is_none() {
             default_id = Some(base_id.clone());
         }
+        let ctx_window = codex_context_window(&m.slug);
+        let default_eff_desc = m
+            .supported_efforts
+            .iter()
+            .find(|o| o.effort == m.default_effort)
+            .map(|o| o.description.as_str())
+            .unwrap_or("");
+        let base_desc = match (!m.description.is_empty(), !default_eff_desc.is_empty()) {
+            (true, true) => Some(format!(
+                "{} — {}",
+                m.description.trim_end_matches('.'),
+                default_eff_desc
+            )),
+            (true, false) => Some(m.description.clone()),
+            (false, true) => Some(default_eff_desc.to_owned()),
+            (false, false) => None,
+        };
 
         // Default entry for the model (uses its default reasoning effort)
         choices.push(LLMInfo {
@@ -196,14 +273,14 @@ pub fn models_by_feature_from_snapshot(snap: &CodexSnapshot) -> ModelsByFeature 
                 request_multiplier: 1,
                 credit_multiplier: None,
             },
-            description: (!m.description.is_empty()).then(|| m.description.clone()),
+            description: base_desc,
             disable_reason: None,
             vision_supported: m.vision_supported,
-            spec: None,
+            spec: Some(codex_model_spec(&m.slug, &m.default_effort)),
             provider: LLMProvider::OpenAI,
             host_configs: HashMap::new(),
             discount_percentage: None,
-            context_window: LLMContextWindow::default(),
+            context_window: ctx_window.clone(),
         });
 
         // Explicit reasoning-effort entries so users can pick any effort supported by their plan
@@ -213,6 +290,16 @@ pub fn models_by_feature_from_snapshot(snap: &CodexSnapshot) -> ModelsByFeature 
             }
             let variant_id = LLMId::from(format!("{}{EFFORT_DELIMITER}{}", m.slug, opt.effort));
             let eff_label = format_effort_label(&opt.effort);
+            let variant_desc = match (!m.description.is_empty(), !opt.description.is_empty()) {
+                (true, true) => Some(format!(
+                    "{} — {}",
+                    m.description.trim_end_matches('.'),
+                    opt.description
+                )),
+                (false, true) => Some(opt.description.clone()),
+                (true, false) => Some(m.description.clone()),
+                (false, false) => None,
+            };
             choices.push(LLMInfo {
                 display_name: format!("{} ({eff_label})", m.display_name),
                 base_model_name: m.display_name.clone(),
@@ -222,14 +309,14 @@ pub fn models_by_feature_from_snapshot(snap: &CodexSnapshot) -> ModelsByFeature 
                     request_multiplier: 1,
                     credit_multiplier: None,
                 },
-                description: (!opt.description.is_empty()).then(|| opt.description.clone()),
+                description: variant_desc,
                 disable_reason: None,
                 vision_supported: m.vision_supported,
-                spec: None,
+                spec: Some(codex_model_spec(&m.slug, &opt.effort)),
                 provider: LLMProvider::OpenAI,
                 host_configs: HashMap::new(),
                 discount_percentage: None,
-                context_window: LLMContextWindow::default(),
+                context_window: ctx_window.clone(),
             });
         }
     }

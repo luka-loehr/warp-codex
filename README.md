@@ -39,10 +39,18 @@
 
 ### Using AI in WarpCodex
 
-- **Toggle Terminal ↔ Agent Mode** — Press `Cmd+I` (or click the Agent icon / just type plain English in the prompt for auto-detection) and pick any Codex model + reasoning effort right in the input bar.
+- **Smart Terminal + Auto-Detect (enabled by default)** — Every tab opens in normal **Terminal mode**: shell commands (`ls`, `git status`, `cargo check`) run straight in your shell, while plain-English prompts (`explain why this build failed`, `refactor src/main.rs`) automatically route to your local Codex Agent. Press `Cmd+I` anytime to manually toggle modes, and use `/model` (or the input-bar model chip) to pick any Codex model + reasoning effort with live Intelligence, Speed, and Quota impact ratings.
 - **Natural-language shell command search** — Type `#` at the start of an empty prompt (or press `Ctrl+\``) to generate runnable shell commands inline.
 - **Dedicated Agent panes, tabs & history** — Press `Ctrl+Space` to split open an Agent pane, click `+` → **New Agent Tab**, or press `Ctrl+2` to open local Agent conversation history in the left sidebar.
 - **Codex & usage settings** — Press `Cmd+,` to manage your ChatGPT login, view 5-hour & 7-day rolling quota bars, and inspect exposed models.
+
+### Side-by-side coexistence with Warp
+
+WarpCodex runs as a completely independent macOS application and **never** reads, symlinks, moves, or modifies an existing `Warp.app` installation:
+- **App bundle & identifier:** `/Applications/WarpCodex.app` (`com.lukaloehr.warp-codex`, Dock plugin `com.lukaloehr.warp-codex.DockTilePlugin`)
+- **Config, themes, workflows & MCP:** `~/.warp-codex/` (never `~/.warp/`)
+- **Local state & SQLite history:** `~/Library/Application Support/com.lukaloehr.warp-codex/` (never shares Warp's Group Container)
+- **Logs, URL scheme & loopback port:** `~/Library/Logs/warp-codex.log`, `warpcodex://`, `127.0.0.1:9289`, and `~/.warp-codex/local-control`
 
 ---
 

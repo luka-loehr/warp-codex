@@ -174,7 +174,9 @@ fn owner_dir(owner: &ManagedStoreOwner) -> Result<PathBuf> {
             format!("standby-{sandbox_id}-{generation}")
         }
     };
-    Ok(home_dir()?.join(".warp").join("github-git").join(component))
+    let base = warp_core::paths::warp_home_config_dir()
+        .unwrap_or_else(|| home_dir().unwrap_or_default().join(".warp-codex"));
+    Ok(base.join("github-git").join(component))
 }
 
 fn private_directory(path: &Path) -> Result<()> {
@@ -281,8 +283,9 @@ fn prepare(owner: impl Into<ManagedStoreOwner>) -> Result<PathBuf> {
         "Managed GitHub owner directory already exists: {}",
         directory.display()
     );
-    private_directory(&home.join(".warp"))?;
-    private_directory(&home.join(".warp/github-git"))?;
+    let base = warp_core::paths::warp_home_config_dir().unwrap_or_else(|| home.join(".warp-codex"));
+    private_directory(&base)?;
+    private_directory(&base.join("github-git"))?;
     private_directory(&directory)?;
     private_directory(&directory.join("gh"))?;
     write_store(&directory, "")?;

@@ -2,12 +2,44 @@
 // builds. See https://doc.rust-lang.org/reference/runtime.html#the-windows_subsystem-attribute.
 #![cfg_attr(feature = "release_bundle", windows_subsystem = "windows")]
 
+use std::path::Path;
+
 use anyhow::Result;
 use warp_core::AppId;
 use warp_core::channel::{Channel, ChannelConfig, ChannelState, OzConfig, WarpServerConfig};
 
+/// One-time migration from WarpCodex v0.1.0–v0.1.2's `~/.warp-oss` folder to `~/.warp-codex`.
+/// Never reads, symlinks, or modifies `~/.warp` (real Warp's directory).
+fn migrate_legacy_warpcodex_dir() {
+    let Some(home) = dirs::home_dir() else {
+        return;
+    };
+    let legacy = home.join(".warp-oss");
+    let target = home.join(".warp-codex");
+    if !target.exists() && legacy.is_dir() {
+        let _ = copy_dir_recursive(&legacy, &target);
+    }
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let dst_path = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path)?;
+        } else if file_type.is_file() {
+            let _ = std::fs::copy(entry.path(), dst_path);
+        }
+    }
+    Ok(())
+}
+
 // Simple wrapper around warp::run() for WarpCodex local builds.
 fn main() -> Result<()> {
+    migrate_legacy_warpcodex_dir();
+
     let mut state = ChannelState::new(
         Channel::Oss,
         ChannelConfig {
@@ -61,7 +93,7 @@ embed_plist::embed_info_plist_bytes!(r#"
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.2</string>
+    <string>0.1.3</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.developer-tools</string>
     <key>NSHighResolutionCapable</key>

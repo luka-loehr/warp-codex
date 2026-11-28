@@ -620,7 +620,20 @@ impl SearchItem for ModelSearchItem {
             );
         }
 
-        let (title, description) = if self.reasoning_level.is_some() {
+        let header_title: String;
+        let header_description: String;
+        let (title, description) = if let Some(desc) = self.description.as_deref()
+            && !desc.trim().is_empty()
+        {
+            header_title = match self.reasoning_level.as_deref() {
+                Some(level) if !self.display_text.contains('(') => {
+                    format!("{} · {level} reasoning", self.display_text)
+                }
+                _ => self.display_text.clone(),
+            };
+            header_description = desc.to_owned();
+            (header_title.as_str(), header_description.as_str())
+        } else if self.reasoning_level.is_some() {
             (REASONING_LEVEL_TITLE, REASONING_LEVEL_DESCRIPTION)
         } else {
             (MODEL_SPECS_TITLE, MODEL_SPECS_DESCRIPTION)

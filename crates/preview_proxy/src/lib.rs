@@ -29,7 +29,7 @@ use uuid::Uuid;
 mod upstream;
 
 // Preview routing must not expose Warp's per-channel control servers.
-const WARP_RESERVED_PORTS: [u16; 6] = [9277, 9278, 9279, 9280, 9281, 9282];
+const WARP_RESERVED_PORTS: [u16; 7] = [9277, 9278, 9279, 9280, 9281, 9282, 9289];
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
 const PORT_FETCH_TIMEOUT: Duration = Duration::from_secs(15);

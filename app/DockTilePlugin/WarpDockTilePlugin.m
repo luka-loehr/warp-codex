@@ -1,6 +1,6 @@
 #include "WarpDockTilePlugin.h"
 
-@implementation WarpDockTilePlugIn {
+@implementation WarpCodexDockTilePlugIn {
     NSFileHandle *_logFileHandle;
 }
 
@@ -25,11 +25,11 @@
             NSDateFormatter *formatter = [[NSDateFormatter alloc] init];
             [formatter setDateFormat:@"yyyy-MM-dd_HH-mm-ss"];
             NSString *timestamp = [formatter stringFromDate:[NSDate date]];
-            NSString *logPath = [NSString stringWithFormat:@"/tmp/warp_docktile_%@.log", timestamp];
+            NSString *logPath = [NSString stringWithFormat:@"/tmp/warpcodex_docktile_%@.log", timestamp];
             NSError *error = nil;
             [[NSFileManager defaultManager] createFileAtPath:logPath contents:nil attributes:nil];
             _logFileHandle = [NSFileHandle fileHandleForWritingAtPath:logPath];
-            [self logMessage:@"WarpDockTilePlugin initialized"];
+            [self logMessage:@"WarpCodexDockTilePlugIn initialized"];
         } @catch (NSException *exception) {
             NSLog(@"Exception during initialization: %@\nStack trace: %@", 
                   exception.reason, 
@@ -144,7 +144,7 @@
         [self logMessage:[NSString stringWithFormat:@"setDockTile called with tile: %@", dockTile ? @"valid" : @"nil"]];
         if (dockTile) {
             // Get the bundle ID for setting up user defaults observation
-            NSBundle *pluginBundle = [NSBundle bundleForClass:[WarpDockTilePlugIn class]];    
+            NSBundle *pluginBundle = [NSBundle bundleForClass:[WarpCodexDockTilePlugIn class]];
             NSString *path = [[pluginBundle bundlePath] stringByAppendingPathComponent:@"Contents/Info.plist"];
             NSDictionary *dict = [NSDictionary dictionaryWithContentsOfFile:path];    
             NSString *bundleId = dict[@"MainAppBundleIdentifier"];
