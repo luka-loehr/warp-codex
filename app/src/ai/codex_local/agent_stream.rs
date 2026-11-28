@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 use warp_multi_agent_api::client_action::{AddMessagesToTask, AppendToMessageContent, CreateTask};
 use warp_multi_agent_api::message::tool_call::{
-    AskUserQuestion, CallMcpTool, RunShellCommand, Subagent, Tool, subagent,
+    CallMcpTool, RunShellCommand, Subagent, Tool, subagent,
 };
 use warp_multi_agent_api::message::tool_call_result::Result as ToolResult;
 use warp_multi_agent_api::message::update_todos::Operation as TodoOperation;
@@ -28,8 +28,8 @@ use warp_multi_agent_api::response_event::{
     ClientActions, StreamFinished, StreamInit, Type as EventType, stream_finished,
 };
 use warp_multi_agent_api::{
-    ApplyFileDiffsResult, CallMcpToolResult, ChargedUsage, ClientAction, CreateTodoList,
-    InferenceUsage, MarkTodosCompleted, Message, RequestCharges, ResponseEvent,
+    ApplyFileDiffsResult, AskUserQuestion, CallMcpToolResult, ChargedUsage, ClientAction,
+    CreateTodoList, InferenceUsage, MarkTodosCompleted, Message, RequestCharges, ResponseEvent,
     RunShellCommandResult, ShellCommandFinished, Task, TodoItem, TokenCount,
     apply_file_diffs_result, ask_user_question, call_mcp_tool_result, client_action,
     run_shell_command_result,
@@ -446,7 +446,7 @@ async fn drive_codex_turn(
                 .ok()
                 .and_then(|mut m| m.remove(tid))
             {
-                let mut carry = parked_q.carry;
+                let carry = parked_q.carry;
                 let reply = build_question_callback_reply(
                     &parked_q.kind,
                     extracted.question_result.as_ref(),
@@ -1526,7 +1526,7 @@ fn extract_turn_inputs(params: &RequestParams) -> ExtractedTurnInputs {
                     prompt_sections.push(query.clone());
                 }
             }
-            AIAgentInput::ActionResult(res) => match &res.result {
+            AIAgentInput::ActionResult { result: res, .. } => match &res.result {
                 AIAgentActionResultType::AskUserQuestion(q_res) => {
                     question_result = Some(q_res.clone());
                 }

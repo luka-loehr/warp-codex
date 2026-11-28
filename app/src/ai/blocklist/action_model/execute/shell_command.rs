@@ -333,25 +333,22 @@ impl ShellCommandExecutor {
                     command,
                 ) {
                     let cmd_for_res = command.clone();
-                    let block_id =
-                        crate::terminal::model::block::BlockId::from(action_id.to_string());
-                    let start_ts = Some(chrono::Local::now());
+                    let block_id = BlockId::from(action_id.to_string());
+                    let start_ts = Some(Local::now());
                     drop(model);
-                    return ActionExecution::new_async(
-                        codex_fut,
-                        move |(output, exit_code), _ctx| {
-                            AIAgentActionResultType::RequestCommandOutput(
-                                RequestCommandOutputResult::Completed {
-                                    block_id,
-                                    command: cmd_for_res,
-                                    output,
-                                    exit_code: warp_core::command::ExitCode::from(exit_code),
-                                    start_ts,
-                                    completed_ts: Some(chrono::Local::now()),
-                                },
-                            )
-                        },
-                    );
+                    let action_fut = async move {
+                        let (output, exit_code) = codex_fut.await;
+                        ActionResult::CommandFinished {
+                            block_id,
+                            output,
+                            exit_code: ExitCode::from(exit_code),
+                            start_ts,
+                            completed_ts: Some(Local::now()),
+                        }
+                    };
+                    return ActionExecution::new_async(action_fut, move |result, _ctx| {
+                        action_result_for_requested_command(cmd_for_res, result)
+                    });
                 }
 
                 // If another conversation has taken over the agent view since this command
