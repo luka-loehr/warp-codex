@@ -3558,6 +3558,13 @@ impl AIBlock {
 
                 self.requested_commands
                     .insert(action_id.clone(), RequestedCommand { view });
+
+                if matches!(
+                    self.action_model.as_ref(ctx).get_action_status(action_id),
+                    Some(AIActionStatus::Blocked)
+                ) {
+                    ctx.emit(AIBlockEvent::ActionBlockedOnUserConfirmation);
+                }
             }
         }
     }

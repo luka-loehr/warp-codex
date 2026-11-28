@@ -440,6 +440,8 @@ impl RequestedCommandView {
             ctx,
         );
 
+        let initial_action_status = action_model.as_ref(ctx).get_action_status(&action_id);
+        let is_already_blocked = matches!(initial_action_status, Some(AIActionStatus::Blocked));
         let is_finished = action_model
             .as_ref(ctx)
             .get_action_result(&action_id)
@@ -606,7 +608,7 @@ impl RequestedCommandView {
             action_type,
             is_editing: false,
             autonomy_setting_speedbump,
-            is_header_expanded: false,
+            is_header_expanded: is_already_blocked,
             header_mouse_state: Default::default(),
             copied_from_citation: None,
             derived_from_citations: Default::default(),
@@ -1088,6 +1090,19 @@ impl RequestedCommandView {
                 self.command_text.truncate(command.len());
             }
             Ordering::Equal => {}
+        }
+
+        if self.editor.is_none()
+            && self.action_type.is_requested_command()
+            && matches!(
+                self.action_model
+                    .as_ref(ctx)
+                    .get_action_status(&self.action_id),
+                Some(AIActionStatus::Blocked)
+            )
+        {
+            self.ensure_editor(ctx);
+            self.set_is_header_expanded(true, ctx);
         }
 
         // If the editor exists, sync it with the updated command text.

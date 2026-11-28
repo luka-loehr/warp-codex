@@ -16,7 +16,7 @@ use warpui::{AppContext, Entity, ModelContext, SingletonEntity};
 
 pub use agent_stream::{
     accept_parked_file_change, cancel_parked_action, generate_codex_multi_agent_output,
-    try_execute_parked_command,
+    has_parked_command, has_parked_file_change, try_execute_parked_command,
 };
 pub use permissions::CodexTurnPermissions;
 pub use rpc::{

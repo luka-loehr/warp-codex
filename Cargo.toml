@@ -492,7 +492,8 @@ debug = false
 strip = "debuginfo"
 
 [profile.release-lto.package.warp]
-opt-level = 1
+opt-level = 0
+codegen-units = 64
 
 # A shorthand profile for `release-lto`.
 # Windows enforces that any path is a maximum of 255 characters and

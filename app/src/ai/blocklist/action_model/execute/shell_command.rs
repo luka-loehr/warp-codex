@@ -214,6 +214,9 @@ impl ShellCommandExecutor {
                 is_risky,
                 ..
             } => {
+                if crate::ai::codex_local::has_parked_command(&input.action.id.to_string()) {
+                    return false;
+                }
                 let Some(escape_char) = self
                     .active_session
                     .as_ref(ctx)

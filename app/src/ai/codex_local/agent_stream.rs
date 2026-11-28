@@ -140,6 +140,22 @@ fn resumable_turns() -> &'static Mutex<HashMap<String, TurnCarryState>> {
     RESUMABLE_TURNS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+/// Returns `true` if `action_id` is an interactive Codex shell command waiting for user approval.
+pub fn has_parked_command(action_id: &str) -> bool {
+    parked_commands()
+        .lock()
+        .ok()
+        .is_some_and(|m| m.contains_key(action_id))
+}
+
+/// Returns `true` if `action_id` is an interactive Codex file diff waiting for user approval.
+pub fn has_parked_file_change(action_id: &str) -> bool {
+    parked_file_changes()
+        .lock()
+        .ok()
+        .is_some_and(|m| m.contains_key(action_id))
+}
+
 /// Invoked by `ShellCommandExecutor::execute` when the user clicks `Run` (or `Run & Auto-approve`)
 /// on a command card proposed by Codex.
 /// - Returns `Some(fut)` if the command is unedited: approves the waiting `codex app-server`
@@ -551,12 +567,13 @@ async fn drive_codex_turn(
         }
     };
 
-    // Determine thread sandbox & approval mode:
-    // - When conversation auto-approve (`Cmd+Shift+Enter`) is active and unsandboxed, run with
-    //   `approvalPolicy: "never"` + `danger-full-access` for zero-overhead autonomous execution.
-    // - Otherwise, run under `sandbox: "read-only"` + `approvalPolicy: "untrusted"` so pure
-    //   read-only inspections succeed safely while every mutating command, file patch, or question
-    //   triggers an explicit approval callback checked against Warp's `AIExecutionProfile`!
+    // Determine thread execution & approval mode:
+    // - Never force a macOS Seatbelt `read-only` sandbox on interactive turns: commands approved in
+    //   Warp must run with full normal host access (`danger-full-access`) just like the user's
+    //   terminal (unless the user explicitly selected Warp's `IsolationLevel::Sandbox`).
+    // - When conversation auto-approve (`Cmd+Shift+I`) is active and unsandboxed, pass
+    //   `approvalPolicy: "never"`; otherwise pass `"untrusted"` so Codex pauses before running any
+    //   command or applying any file patch and checks Warp's live `AIExecutionProfile`!
     let full_auto = permissions.autoexecute_any_action
         && !permissions.is_sandboxed
         && permissions.bypass_user_denylist_on_auto_approve;
@@ -567,13 +584,11 @@ async fn drive_codex_turn(
     };
     let sandbox_mode = if extracted.is_passive {
         "read-only"
-    } else if full_auto {
+    } else {
         match params.isolation_level {
             warp_multi_agent_api::IsolationLevel::Sandbox => "workspace-write",
             _ => "danger-full-access",
         }
-    } else {
-        "read-only"
     };
 
     // 3. Start, resume, or fork the Codex thread
@@ -847,7 +862,7 @@ async fn stream_carry_until_pause_or_done(
                                 },
                             );
                         }
-                        emit_segment_finished(tx, 0.0, 0).await;
+                        pause_segment_for_user_approval(tx).await;
                         return;
                     }
 
@@ -908,7 +923,7 @@ async fn stream_carry_until_pause_or_done(
                                 },
                             );
                         }
-                        emit_segment_finished(tx, 0.0, 0).await;
+                        pause_segment_for_user_approval(tx).await;
                         return;
                     }
 
@@ -961,7 +976,7 @@ async fn stream_carry_until_pause_or_done(
                                 },
                             );
                         }
-                        emit_segment_finished(tx, 0.0, 0).await;
+                        pause_segment_for_user_approval(tx).await;
                         return;
                     }
 
@@ -984,7 +999,7 @@ async fn stream_carry_until_pause_or_done(
                         let reason = params["reason"]
                             .as_str()
                             .filter(|s| !s.trim().is_empty())
-                            .unwrap_or("Codex requested additional sandbox permissions");
+                            .unwrap_or("Codex requested additional permissions");
                         let q = build_single_choice_question(
                             "perm_scope",
                             &format!("{reason} — grant access?"),
@@ -1028,7 +1043,7 @@ async fn stream_carry_until_pause_or_done(
                                 },
                             );
                         }
-                        emit_segment_finished(tx, 0.0, 0).await;
+                        pause_segment_for_user_approval(tx).await;
                         return;
                     }
 
@@ -1082,7 +1097,7 @@ async fn stream_carry_until_pause_or_done(
                                 },
                             );
                         }
-                        emit_segment_finished(tx, 0.0, 0).await;
+                        pause_segment_for_user_approval(tx).await;
                         return;
                     }
 
@@ -1290,6 +1305,16 @@ async fn stream_carry_until_pause_or_done(
         0.0
     };
     emit_segment_finished(tx, ctx_fraction, carry.last_in_tokens).await;
+}
+
+/// Yields ~2 UI frames after emitting a `ToolCall` before closing the response stream segment so
+/// `AIBlock` constructs the inline confirmation view (`RequestedCommandView` / `CodeDiffView` /
+/// `AskUserQuestionView`) before `ActionBlockedOnUserConfirmation` expands and focuses it.
+async fn pause_segment_for_user_approval(
+    tx: &async_channel::Sender<Result<ResponseEvent, Arc<AIApiError>>>,
+) {
+    async_io::Timer::after(std::time::Duration::from_millis(35)).await;
+    emit_segment_finished(tx, 0.0, 0).await;
 }
 
 async fn emit_segment_finished(

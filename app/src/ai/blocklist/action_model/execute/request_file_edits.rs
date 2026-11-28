@@ -111,6 +111,10 @@ impl RequestFileEditsExecutor {
             return true;
         }
 
+        if crate::ai::codex_local::has_parked_file_change(&input.action.id.to_string()) {
+            return false;
+        }
+
         BlocklistAIPermissions::as_ref(ctx)
             .can_write_files(
                 &conversation_id,

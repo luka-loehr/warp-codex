@@ -6,14 +6,14 @@ on:
       tag:
         description: "Release tag to publish (leave empty to build artifact only)"
         required: false
-        default: "v0.1.4"
+        default: "v0.1.5"
 
 permissions:
   contents: write
 
 env:
   CARGO_TERM_COLOR: always
-  CARGO_BUILD_JOBS: "3"
+  CARGO_BUILD_JOBS: "4"
   MACOSX_DEPLOYMENT_TARGET: "10.14"
 
 jobs:
@@ -34,8 +34,17 @@ jobs:
 
       - name: Install macOS build dependencies
         run: |
-          brew install jq pkgconf llvm protobuf create-dmg
-          xcodebuild -downloadComponent MetalToolchain || true
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          export HOMEBREW_NO_ENV_HINTS=1
+          MISSING=()
+          for pkg in jq pkgconf llvm protobuf create-dmg; do
+            brew list --versions "$pkg" >/dev/null 2>&1 || MISSING+=("$pkg")
+          done
+          if [ "${#MISSING[@]}" -gt 0 ]; then
+            brew install --quiet "${MISSING[@]}"
+          fi
+          xcrun -sdk macosx metal -v >/dev/null 2>&1 || xcodebuild -downloadComponent MetalToolchain || true
 
       - name: Install pinned Rust toolchain
         run: |
