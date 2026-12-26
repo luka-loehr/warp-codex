@@ -132,7 +132,7 @@ function filterToClient(schema: GraphQLSchema): GraphQLSchema {
   return pruneSchema(filtered);
 }
 
-module.exports = async (schemaUrl: string) => {
+export default async (schemaUrl: string) => {
   // Adapted from https://the-guild.dev/graphql/codegen/docs/config-reference/schema-field#custom-schema-loader
   const response = await fetch(schemaUrl, {
     method: 'POST',
